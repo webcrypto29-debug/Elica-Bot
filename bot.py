@@ -3,6 +3,7 @@ import json
 import time
 import secrets
 import threading
+from flask import Flask
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -27,7 +28,21 @@ BATCH_SESSIONS = {}
 DIRTY_COUNTER = 0
 CACHE_FILE = "elica_db_cache.json"
 
+# --- Render Health Check Server ---
+app = Flask(__name__)
 
+
+@app.route("/")
+def health():
+    return "Elica7283_bot is running", 200
+
+
+def run_web_server():
+    port = int(os.getenv("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+
+# --- Telegram DB Channel Helpers ---
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
@@ -314,6 +329,7 @@ def handle_stats(message):
 
 
 if __name__ == "__main__":
+    threading.Thread(target=run_web_server, daemon=True).start()
     bootstrap_from_channel()
     print("Elica7283_bot running with Telegram Channel DB...")
     bot.infinity_polling(skip_pending=True)
