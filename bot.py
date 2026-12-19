@@ -3,7 +3,7 @@ import json
 import time
 import secrets
 import threading
-from flask import Flask
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -28,18 +28,25 @@ BATCH_SESSIONS = {}
 DIRTY_COUNTER = 0
 CACHE_FILE = "elica_db_cache.json"
 
-# --- Render Health Check Server ---
-app = Flask(__name__)
 
+# --- Render Health Check Server (Stdlib, No Flask Needed) ---
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"Elica7283_bot is running"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-@app.route("/")
-def health():
-    return "Elica7283_bot is running", 200
+    def log_message(self, format, *args):
+        return
 
 
 def run_web_server():
     port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
 
 
 # --- Telegram DB Channel Helpers ---
