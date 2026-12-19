@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Elica7283 - Unlock File</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      display: flex;
+      min-height: 100vh;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 16px;
+      padding: 24px;
+      text-align: center;
+      box-shadow: 0 20px 40px rgba(0,0,0,0.35);
+    }
+    .btn {
+      display: inline-block;
+      width: 100%;
+      box-sizing: border-box;
+      margin-top: 14px;
+      padding: 13px 20px;
+      border-radius: 10px;
+      background: #22c55e;
+      color: #052e16;
+      font-weight: 700;
+      text-decoration: none;
+      border: none;
+      cursor: pointer;
+      font-size: 15px;
+    }
+    .btn.secondary {
+      background: #3b82f6;
+      color: #ffffff;
+    }
+    .btn.disabled {
+      background: #475569;
+      color: #cbd5e1;
+      pointer-events: none;
+    }
+    .note {
+      margin-top: 12px;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+  </style>
+  <script src="//libtl.com/sdk.js" data-zone="12527928" data-sdk="show_12527928"></script>
+</head>
+<body>
+  <div class="card">
+    <h2>Unlock Your File</h2>
+    <p id="status">Ad complete karke Telegram file access lo.</p>
+
+    <button id="watch-ad-btn" class="btn secondary" type="button">
+      ▶ Watch Ad (Zone 12527928)
+    </button>
+
+    <a id="continue-btn" class="btn disabled" href="#">Get File on Telegram</a>
+    <div class="note" id="debug-info"></div>
+  </div>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const nonce = params.get("nonce") || "";
+      const bot = (params.get("bot") || "Elica7283_bot").replace(/^@/, "");
+      const watchBtn = document.getElementById("watch-ad-btn");
+      const continueBtn = document.getElementById("continue-btn");
+      const statusEl = document.getElementById("status");
+
+      if (!nonce) {
+        statusEl.textContent = "Invalid unlock nonce. Bot se naya link open karo.";
+        watchBtn.classList.add("disabled");
+        return;
+      }
+
+      const targetUrl = `https://t.me/${encodeURIComponent(bot)}?start=unlock_${encodeURIComponent(nonce)}`;
+
+      function unlockNow() {
+        continueBtn.href = targetUrl;
+        continueBtn.classList.remove("disabled");
+        statusEl.textContent = "✅ Ad verified! Ab Telegram par file le lo.";
+      }
+
+      watchBtn.addEventListener("click", function () {
+        watchBtn.classList.add("disabled");
+        statusEl.textContent = "Loading Monetag ad...";
+
+        if (typeof window.show_12527928 === "function") {
+          Promise.resolve(window.show_12527928())
+            .then(unlockNow)
+            .catch(function () {
+              // Fallback if ad blocker / SDK resolves differently
+              setTimeout(unlockNow, 4000);
+            });
+        } else {
+          // Fallback timer if SDK script didn't expose function yet
+          setTimeout(unlockNow, 5000);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
