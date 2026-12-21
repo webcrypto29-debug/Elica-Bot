@@ -23,6 +23,7 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
 DB_LOCK = threading.Lock()
 SYNC_LOCK = threading.Lock()
+STATE_LOCK = threading.Lock()
 ADMIN_STATES = {}  # admin_id -> dict describing active flow
 
 BACKUP_TAG = "ELICA_DB_BACKUP_V1"
@@ -375,18 +376,21 @@ def deliver_record(chat_id: int, token: str):
         return
 
     sent_count = 0
+    last_err = None
     for mid in rec["msgs"]:
         try:
             bot.copy_message(chat_id, DB_CHANNEL_ID, mid)
             sent_count += 1
             time.sleep(0.15)
         except Exception as e:
+            last_err = e
             print(f"[COPY ERR] msg {mid}: {e}")
 
     if sent_count > 0:
         increment_views(token)
     else:
-        bot.send_message(chat_id, "⚠️ Files DB Channel se copy nahi ho paayin.")
+        safe_err = str(last_err or "unknown").replace("<", "&lt;").replace(">", "&gt;")
+        bot.send_message(chat_id, f"⚠️ Files DB Channel se copy nahi ho paayin: <code>{safe_err}</code>")
 
 
 # --- UI Builders ---
@@ -450,7 +454,8 @@ def extract_or_copy_db_msg_id(message):
 
 
 def start_genlink_flow(chat_id: int, uid: int):
-    ADMIN_STATES[uid] = {"mode": "genlink"}
+    with STATE_LOCK:
+        ADMIN_STATES[uid] = {"mode": "genlink"}
     bot.send_message(
         chat_id,
         "🔗 <b>Generate Link Mode</b>\n"
@@ -460,7 +465,8 @@ def start_genlink_flow(chat_id: int, uid: int):
 
 
 def start_batch_flow(chat_id: int, uid: int):
-    ADMIN_STATES[uid] = {"mode": "batch", "step": "start", "start_id": None}
+    with STATE_LOCK:
+        ADMIN_STATES[uid] = {"mode": "batch", "step": "start", "start_id": None}
     bot.send_message(
         chat_id,
         "📦 <b>Batch Link Mode</b>\n"
@@ -547,7 +553,9 @@ def handle_start(message):
 def handle_cancel(message):
     if not is_admin(message.from_user.id):
         return
-    if ADMIN_STATES.pop(message.from_user.id, None) is not None:
+    with STATE_LOCK:
+        removed = ADMIN_STATES.pop(message.from_user.id, None) is not None
+    if removed:
         bot.reply_to(message, "🛑 Active mode cancel kar diya gaya.")
     else:
         bot.reply_to(message, "Koi active mode nahi tha.")
@@ -626,19 +634,24 @@ def handle_del(message):
         bot.reply_to(message, f"❌ Token <code>{token}</code> nahi mila.")
 
 
-@bot.message_handler(func=lambda m: is_admin(m.from_user.id) and m.from_user.id in ADMIN_STATES, content_types=[
-    "text", "photo", "video", "document", "audio", "voice", "animation", "sticker", "video_note"
-])
+@bot.message_handler(
+    func=lambda m: is_admin(m.from_user.id) and _has_admin_state(m.from_user.id),
+    content_types=["text", "photo", "video", "document", "audio", "voice", "animation", "sticker", "video_note"],
+)
 def handle_admin_flows(message):
     uid = message.from_user.id
-    state = ADMIN_STATES.get(uid)
-    if not state:
-        return
+    with STATE_LOCK:
+        state = ADMIN_STATES.get(uid)
+        if not state:
+            return
+        mode = state.get("mode")
+        step = state.get("step")
+        start_id = state.get("start_id")
 
-    mode = state.get("mode")
     try:
         if mode == "genlink":
-            ADMIN_STATES.pop(uid, None)
+            with STATE_LOCK:
+                ADMIN_STATES.pop(uid, None)
             copied = bot.copy_message(DB_CHANNEL_ID, message.chat.id, message.message_id)
             title = (
                 message.caption
@@ -652,15 +665,15 @@ def handle_admin_flows(message):
 
         if mode == "batch":
             msg_id = extract_or_copy_db_msg_id(message)
-            if state["step"] == "start":
-                state["start_id"] = msg_id
-                state["step"] = "end"
+            if step == "start":
+                with STATE_LOCK:
+                    ADMIN_STATES[uid] = {"mode": "batch", "step": "end", "start_id": msg_id}
                 bot.reply_to(message, f"✅ Start ID: <code>{msg_id}</code>. Ab <b>End</b> file/message ya ID bhejo.")
                 return
 
-            start_id = state["start_id"]
             end_id = msg_id
-            ADMIN_STATES.pop(uid, None)
+            with STATE_LOCK:
+                ADMIN_STATES.pop(uid, None)
             if end_id < start_id:
                 start_id, end_id = end_id, start_id
             count = end_id - start_id + 1
@@ -672,8 +685,14 @@ def handle_admin_flows(message):
             share_link = f"https://t.me/{BOT_USERNAME}?start={token}"
             bot.reply_to(message, f"✅ <b>Batch Ready</b> ({len(ids)} msgs)\n<code>{share_link}</code>")
     except Exception as e:
-        ADMIN_STATES.pop(uid, None)
+        with STATE_LOCK:
+            ADMIN_STATES.pop(uid, None)
         bot.reply_to(message, f"❌ Error: {e}")
+
+
+def _has_admin_state(uid: int) -> bool:
+    with STATE_LOCK:
+        return uid in ADMIN_STATES
 
 
 @bot.callback_query_handler(func=lambda call: True)
