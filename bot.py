@@ -1,4 +1,5 @@
 import os
+import io
 import json
 import time
 import secrets
@@ -21,7 +22,10 @@ MAX_BATCH_SIZE = int(os.getenv("MAX_BATCH_SIZE", "300"))
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
 DB_LOCK = threading.Lock()
-BATCH_SESSIONS = {}  # admin_id -> {"step": "await_start"|"await_end", "start_id": int | None}
+SYNC_LOCK = threading.Lock()
+ADMIN_STATES = {}  # admin_id -> dict describing active flow
+
+BACKUP_TAG = "ELICA_DB_BACKUP_V1"
 
 
 # --- Render Health Check Server (Stdlib, No Flask Needed) ---
@@ -44,7 +48,7 @@ def run_web_server():
     server.serve_forever()
 
 
-# --- SQLite Persistence (Survives Restarts) ---
+# --- SQLite Local Cache + Telegram DB Channel Backup ---
 def get_conn():
     db_dir = os.path.dirname(DB_PATH)
     if db_dir:
@@ -68,6 +72,11 @@ def init_db():
                     created_at INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS meta (
+                    k TEXT PRIMARY KEY,
+                    v TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS pending_unlocks (
                     nonce TEXT PRIMARY KEY,
                     token TEXT NOT NULL,
@@ -83,6 +92,125 @@ def init_db():
             conn.commit()
         finally:
             conn.close()
+
+
+def get_meta(key: str):
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT v FROM meta WHERE k = ?", (key,)).fetchone()
+            return row["v"] if row else None
+        finally:
+            conn.close()
+
+
+def set_meta(key: str, value: str):
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            conn.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", (key, value))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def export_records_dict() -> dict:
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            rows = conn.execute("SELECT * FROM records").fetchall()
+            out = {}
+            for r in rows:
+                out[r["token"]] = {
+                    "type": r["rec_type"],
+                    "msgs": json.loads(r["msg_ids_json"]),
+                    "title": r["title"],
+                    "views": r["views"],
+                    "created_at": r["created_at"],
+                }
+            return out
+        finally:
+            conn.close()
+
+
+def import_records_dict(records: dict):
+    if not isinstance(records, dict):
+        return
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            for token, rec in records.items():
+                if not isinstance(rec, dict):
+                    continue
+                msgs = rec.get("msgs", [])
+                rec_type = rec.get("type", "single")
+                title = str(rec.get("title", "Untitled"))[:80]
+                created_at = int(rec.get("created_at", time.time()))
+                views = int(rec.get("views", 0))
+
+                existing = conn.execute("SELECT views FROM records WHERE token = ?", (token,)).fetchone()
+                final_views = max(views, existing["views"]) if existing else views
+
+                conn.execute(
+                    """
+                    INSERT INTO records (token, rec_type, msg_ids_json, title, views, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(token) DO UPDATE SET
+                        rec_type = excluded.rec_type,
+                        msg_ids_json = excluded.msg_ids_json,
+                        title = excluded.title,
+                        views = MAX(records.views, excluded.views)
+                    """,
+                    (token, rec_type, json.dumps(msgs), title, final_views, created_at),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def sync_to_telegram_db(pin_backup: bool = False):
+    with SYNC_LOCK:
+        payload = {
+            "tag": BACKUP_TAG,
+            "updated_at": int(time.time()),
+            "records": export_records_dict(),
+        }
+        raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        bio = io.BytesIO(raw_bytes)
+        bio.name = "elica_db_backup.json"
+
+        try:
+            sent = bot.send_document(
+                DB_CHANNEL_ID,
+                bio,
+                caption=f"<code>{BACKUP_TAG}</code> | links: <b>{len(payload['records'])}</b>",
+                disable_notification=True,
+            )
+            set_meta("last_backup_msg_id", str(sent.message_id))
+            if pin_backup:
+                try:
+                    bot.pin_chat_message(DB_CHANNEL_ID, sent.message_id, disable_notification=True)
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"[TG DB BACKUP WARN] {e}")
+
+
+def restore_from_telegram_db():
+    try:
+        chat = bot.get_chat(DB_CHANNEL_ID)
+        pinned = getattr(chat, "pinned_message", None)
+        doc = getattr(pinned, "document", None) if pinned else None
+        if doc and doc.file_name and "elica_db_backup" in doc.file_name:
+            file_info = bot.get_file(doc.file_id)
+            content = bot.download_file(file_info.file_path)
+            parsed = json.loads(content.decode("utf-8"))
+            if parsed.get("tag") == BACKUP_TAG:
+                import_records_dict(parsed.get("records", {}))
+                print(f"[RESTORED] {len(parsed.get('records', {}))} records from pinned Telegram DB backup.")
+                return
+    except Exception as e:
+        print(f"[RESTORE WARN] {e}")
 
 
 def cleanup_expired():
@@ -118,6 +246,7 @@ def register_record(rec_type: str, msg_ids: list, title: str) -> str:
             conn.commit()
         finally:
             conn.close()
+    threading.Thread(target=sync_to_telegram_db, kwargs={"pin_backup": True}, daemon=True).start()
     return token
 
 
@@ -261,15 +390,15 @@ def build_start_keyboard(admin: bool) -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(row_width=2)
     if admin:
         kb.add(
-            InlineKeyboardButton("📊 Stats", callback_data="stats:1"),
-            InlineKeyboardButton("📦 Batch Mode", callback_data="ui:batch_help"),
+            InlineKeyboardButton("🔗 Generate Link", callback_data="flow:genlink"),
+            InlineKeyboardButton("📦 Batch Link", callback_data="flow:batch"),
         )
         kb.add(
-            InlineKeyboardButton("🔗 GenLink Guide", callback_data="ui:genlink_help"),
-            InlineKeyboardButton("🗑 Delete Link", callback_data="ui:del_help"),
+            InlineKeyboardButton("📊 Stats", callback_data="stats:1"),
+            InlineKeyboardButton("💾 Backup DB", callback_data="flow:backup"),
         )
     else:
-        kb.add(InlineKeyboardButton("📢 Channel / Updates", url=f"https://t.me/{BOT_USERNAME}"))
+        kb.add(InlineKeyboardButton("📢 Updates", url=f"https://t.me/{BOT_USERNAME}"))
     return kb
 
 
@@ -307,6 +436,35 @@ def render_stats_message(page: int = 1):
     return "\n".join(lines), kb
 
 
+def extract_or_copy_db_msg_id(message):
+    if message.forward_from_chat and message.forward_from_chat.id == DB_CHANNEL_ID:
+        return message.forward_from_message_id
+    if message.text and message.text.strip().isdigit():
+        return int(message.text.strip())
+    copied = bot.copy_message(DB_CHANNEL_ID, message.chat.id, message.message_id)
+    return copied.message_id
+
+
+def start_genlink_flow(chat_id: int, uid: int):
+    ADMIN_STATES[uid] = {"mode": "genlink"}
+    bot.send_message(
+        chat_id,
+        "🔗 <b>Generate Link Mode</b>\n"
+        "Kisi reply ki zaroorat nahi hai — seedha apni <b>file, video, photo, document ya text</b> bhejo.\n"
+        "Cancel karne ke liye <code>/cancel</code> bhejo.",
+    )
+
+
+def start_batch_flow(chat_id: int, uid: int):
+    ADMIN_STATES[uid] = {"mode": "batch", "step": "start", "start_id": None}
+    bot.send_message(
+        chat_id,
+        "📦 <b>Batch Link Mode</b>\n"
+        "Pehli <b>file/message</b> bhejo (ya DB Channel ka message ID / forward).\n"
+        "Cancel karne ke liye <code>/cancel</code> bhejo.",
+    )
+
+
 # --- Handlers ---
 @bot.message_handler(commands=["start"])
 def handle_start(message):
@@ -321,12 +479,14 @@ def handle_start(message):
             text = (
                 f"✨ <b>@{BOT_USERNAME} — Admin Panel</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                "• <b>Single Link:</b> Kisi file/msg ko reply karke <code>/genlink</code>\n"
-                "• <b>Batch Link:</b> <code>/batch</code> (cancel ke liye <code>/cancel</code>)\n"
-                "• <b>Stats:</b> <code>/stats</code>\n"
-                "• <b>Delete:</b> <code>/del &lt;token&gt;</code>\n"
+                "• <code>/genlink</code> ya <code>/generate</code> → bina reply ke file bhejo\n"
+                "• <code>/batch</code> → start &amp; end file/ID bhejo\n"
+                "• <code>/stats</code> → live dashboard\n"
+                "• <code>/backup</code> → Telegram DB mein pin backup\n"
+                "• <code>/del &lt;token&gt;</code> → link delete\n"
+                "• <code>/cancel</code> → active mode band\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                "💾 Storage: <b>SQLite Persistent</b>"
+                "☁️ Backup: <b>Telegram DB Channel + SQLite</b>"
             )
         else:
             text = (
@@ -378,88 +538,49 @@ def handle_start(message):
 def handle_cancel(message):
     if not is_admin(message.from_user.id):
         return
-    if BATCH_SESSIONS.pop(message.from_user.id, None) is not None:
-        bot.reply_to(message, "🛑 Batch mode cancel kar diya gaya.")
+    if ADMIN_STATES.pop(message.from_user.id, None) is not None:
+        bot.reply_to(message, "🛑 Active mode cancel kar diya gaya.")
     else:
-        bot.reply_to(message, "Koi active batch session nahi tha.")
+        bot.reply_to(message, "Koi active mode nahi tha.")
 
 
-@bot.message_handler(commands=["genlink"])
+@bot.message_handler(commands=["genlink", "generate"])
 def handle_genlink(message):
     if not is_admin(message.from_user.id):
         return
-    if not message.reply_to_message:
-        bot.reply_to(message, "Kisi file/media/text message ko <b>reply</b> karke <code>/genlink</code> bhejo.")
+    text = (message.text or "").strip().lower()
+    if text.startswith("/generate") and "link" in text and message.reply_to_message is None:
+        start_genlink_flow(message.chat.id, message.from_user.id)
         return
-
-    src = message.reply_to_message
-    try:
-        copied = bot.copy_message(DB_CHANNEL_ID, src.chat.id, src.message_id)
-        if src.caption:
-            title = src.caption
-        elif getattr(src, "document", None) and src.document.file_name:
-            title = src.document.file_name
-        else:
-            title = "Single File"
-        token = register_record("single", [copied.message_id], title)
-        share_link = f"https://t.me/{BOT_USERNAME}?start={token}"
-        bot.reply_to(message, f"✅ <b>GenLink Ready</b>\n<code>{share_link}</code>")
-    except Exception as e:
-        bot.reply_to(message, f"❌ Error: {e}")
+    if message.reply_to_message:
+        src = message.reply_to_message
+        try:
+            copied = bot.copy_message(DB_CHANNEL_ID, src.chat.id, src.message_id)
+            title = src.caption or (getattr(src.document, "file_name", None) if getattr(src, "document", None) else None) or "Single File"
+            token = register_record("single", [copied.message_id], title)
+            share_link = f"https://t.me/{BOT_USERNAME}?start={token}"
+            bot.reply_to(message, f"✅ <b>GenLink Ready</b>\n<code>{share_link}</code>")
+            return
+        except Exception as e:
+            bot.reply_to(message, f"❌ Error: {e}")
+            return
+    start_genlink_flow(message.chat.id, message.from_user.id)
 
 
 @bot.message_handler(commands=["batch"])
 def handle_batch(message):
     if not is_admin(message.from_user.id):
         return
-    uid = message.from_user.id
-    BATCH_SESSIONS[uid] = {"step": "await_start", "start_id": None}
-    bot.reply_to(
-        message,
-        "📦 <b>Batch Mode Started</b>\n"
-        "DB Channel ka pehla message forward karo, uski <b>message ID</b> bhejo, ya reply karo.\n"
-        "Rokne ke liye <code>/cancel</code> bhejo.",
-    )
+    start_batch_flow(message.chat.id, message.from_user.id)
 
 
-@bot.message_handler(func=lambda m: is_admin(m.from_user.id) and m.from_user.id in BATCH_SESSIONS)
-def handle_batch_steps(message):
-    uid = message.from_user.id
-    sess = BATCH_SESSIONS.get(uid)
-    if not sess:
+@bot.message_handler(commands=["backup"])
+def handle_backup(message):
+    if not is_admin(message.from_user.id):
         return
-
-    msg_id = None
-    if message.forward_from_chat and message.forward_from_chat.id == DB_CHANNEL_ID:
-        msg_id = message.forward_from_message_id
-    elif message.text and message.text.strip().isdigit():
-        msg_id = int(message.text.strip())
-    elif message.reply_to_message:
-        copied = bot.copy_message(DB_CHANNEL_ID, message.chat.id, message.reply_to_message.message_id)
-        msg_id = copied.message_id
-
-    if not msg_id:
-        bot.reply_to(message, "DB Channel ka forwarded message, ID, ya reply bhejo (ya <code>/cancel</code>).")
-        return
-
-    if sess["step"] == "await_start":
-        sess["start_id"] = msg_id
-        sess["step"] = "await_end"
-        bot.reply_to(message, f"✅ Start ID: <code>{msg_id}</code>. Ab <b>End</b> message forward/ID bhejo.")
-    else:
-        start_id = sess["start_id"]
-        end_id = msg_id
-        BATCH_SESSIONS.pop(uid, None)
-        if end_id < start_id:
-            start_id, end_id = end_id, start_id
-        count = end_id - start_id + 1
-        if count > MAX_BATCH_SIZE:
-            bot.reply_to(message, f"⚠️ Max batch limit <b>{MAX_BATCH_SIZE}</b> messages hai.")
-            return
-        ids = list(range(start_id, end_id + 1))
-        token = register_record("batch", ids, f"Batch ({start_id}-{end_id})")
-        share_link = f"https://t.me/{BOT_USERNAME}?start={token}"
-        bot.reply_to(message, f"✅ <b>Batch Ready</b> ({len(ids)} msgs)\n<code>{share_link}</code>")
+    msg = bot.reply_to(message, "☁️ Telegram DB Channel mein backup sync kar raha hoon...")
+    sync_to_telegram_db(pin_backup=True)
+    bot.edit_message_text("✅ Backup Telegram DB Channel mein save aur pin ho gaya.", msg.chat.id, msg.message_id)
 
 
 @bot.message_handler(commands=["stats"])
@@ -490,9 +611,60 @@ def handle_del(message):
         finally:
             conn.close()
     if deleted:
+        threading.Thread(target=sync_to_telegram_db, kwargs={"pin_backup": True}, daemon=True).start()
         bot.reply_to(message, f"🗑 Link <code>{token}</code> delete ho gaya.")
     else:
         bot.reply_to(message, f"❌ Token <code>{token}</code> nahi mila.")
+
+
+@bot.message_handler(func=lambda m: is_admin(m.from_user.id) and m.from_user.id in ADMIN_STATES, content_types=[
+    "text", "photo", "video", "document", "audio", "voice", "animation", "sticker", "video_note"
+])
+def handle_admin_flows(message):
+    uid = message.from_user.id
+    state = ADMIN_STATES.get(uid)
+    if not state:
+        return
+
+    mode = state.get("mode")
+    try:
+        if mode == "genlink":
+            ADMIN_STATES.pop(uid, None)
+            copied = bot.copy_message(DB_CHANNEL_ID, message.chat.id, message.message_id)
+            title = (
+                message.caption
+                or (getattr(message.document, "file_name", None) if getattr(message.document, "file_name", None) else None)
+                or (message.text if message.text else "Single File")
+            )
+            token = register_record("single", [copied.message_id], title)
+            share_link = f"https://t.me/{BOT_USERNAME}?start={token}"
+            bot.reply_to(message, f"✅ <b>GenLink Ready</b>\n<code>{share_link}</code>")
+            return
+
+        if mode == "batch":
+            msg_id = extract_or_copy_db_msg_id(message)
+            if state["step"] == "start":
+                state["start_id"] = msg_id
+                state["step"] = "end"
+                bot.reply_to(message, f"✅ Start ID: <code>{msg_id}</code>. Ab <b>End</b> file/message ya ID bhejo.")
+                return
+
+            start_id = state["start_id"]
+            end_id = msg_id
+            ADMIN_STATES.pop(uid, None)
+            if end_id < start_id:
+                start_id, end_id = end_id, start_id
+            count = end_id - start_id + 1
+            if count > MAX_BATCH_SIZE:
+                bot.reply_to(message, f"⚠️ Max batch limit <b>{MAX_BATCH_SIZE}</b> messages hai.")
+                return
+            ids = list(range(start_id, end_id + 1))
+            token = register_record("batch", ids, f"Batch ({start_id}-{end_id})")
+            share_link = f"https://t.me/{BOT_USERNAME}?start={token}"
+            bot.reply_to(message, f"✅ <b>Batch Ready</b> ({len(ids)} msgs)\n<code>{share_link}</code>")
+    except Exception as e:
+        ADMIN_STATES.pop(uid, None)
+        bot.reply_to(message, f"❌ Error: {e}")
 
 
 @bot.callback_query_handler(func=lambda call: True)
@@ -511,20 +683,22 @@ def handle_callbacks(call):
         except Exception:
             pass
         bot.answer_callback_query(call.id)
-    elif data == "ui:batch_help":
+    elif data == "flow:genlink":
         bot.answer_callback_query(call.id)
-        bot.send_message(call.message.chat.id, "📦 <code>/batch</code> bhejo, phir Start aur End message ID/forward do.")
-    elif data == "ui:genlink_help":
+        start_genlink_flow(call.message.chat.id, uid)
+    elif data == "flow:batch":
         bot.answer_callback_query(call.id)
-        bot.send_message(call.message.chat.id, "🔗 Kisi file ya message ko reply karke <code>/genlink</code> bhejo.")
-    elif data == "ui:del_help":
-        bot.answer_callback_query(call.id)
-        bot.send_message(call.message.chat.id, "🗑 Link hatane ke liye <code>/del &lt;token&gt;</code> bhejo.")
+        start_batch_flow(call.message.chat.id, uid)
+    elif data == "flow:backup":
+        bot.answer_callback_query(call.id, "Backing up...")
+        sync_to_telegram_db(pin_backup=True)
+        bot.send_message(call.message.chat.id, "✅ Telegram DB Channel backup pinned.")
 
 
 if __name__ == "__main__":
     init_db()
     cleanup_expired()
+    restore_from_telegram_db()
     threading.Thread(target=run_web_server, daemon=True).start()
-    print("Elica7283_bot running with SQLite persistence...")
+    print("Elica7283_bot running with Telegram DB backup + SQLite...")
     bot.infinity_polling(skip_pending=True)
