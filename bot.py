@@ -8,10 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN environment variable is required.")
-
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9092391012:AAH819sbYO1ZAQMe3u5Xakzg68I5CniUZmg").strip()
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "2065836523").split(",") if x.strip()}
 DB_CHANNEL_ID = int(os.getenv("DB_CHANNEL_ID", "-1005851364485"))
 BOT_USERNAME = os.getenv("BOT_USERNAME", "Elica7283_bot").lstrip("@")
@@ -27,7 +24,7 @@ DB_LOCK = threading.Lock()
 BATCH_SESSIONS = {}  # admin_id -> {"step": "await_start"|"await_end", "start_id": int | None}
 
 
-# --- Render Health Check Server ---
+# --- Render Health Check Server (Stdlib, No Flask Needed) ---
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         body = b"Elica7283_bot is running"
@@ -49,6 +46,9 @@ def run_web_server():
 
 # --- SQLite Persistence (Survives Restarts) ---
 def get_conn():
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
