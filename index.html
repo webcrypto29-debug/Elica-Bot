@@ -87,8 +87,11 @@
       }
 
       const targetUrl = `https://t.me/${encodeURIComponent(bot)}?start=unlock_${encodeURIComponent(nonce)}`;
+      let unlocked = false;
 
       function unlockNow() {
+        if (unlocked) return;
+        unlocked = true;
         continueBtn.href = targetUrl;
         continueBtn.classList.remove("disabled");
         statusEl.textContent = "✅ Ad verified! Ab Telegram par file le lo.";
