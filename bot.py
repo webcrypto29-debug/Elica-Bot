@@ -62,6 +62,8 @@ def init_db():
     with DB_LOCK:
         conn = get_conn()
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS records (
                     token TEXT PRIMARY KEY,
@@ -300,10 +302,12 @@ def consume_pending_unlock(nonce: str, user_id: int):
             row = conn.execute("SELECT * FROM pending_unlocks WHERE nonce = ?", (nonce,)).fetchone()
             if not row:
                 return None
+            if row["exp"] < now or row["user_id"] != user_id:
+                conn.execute("DELETE FROM pending_unlocks WHERE nonce = ?", (nonce,))
+                conn.commit()
+                return None
             conn.execute("DELETE FROM pending_unlocks WHERE nonce = ?", (nonce,))
             conn.commit()
-            if row["exp"] < now or row["user_id"] != user_id:
-                return None
             return row["token"]
         finally:
             conn.close()
@@ -498,10 +502,15 @@ def handle_start(message):
         return
 
     if param.startswith("unlock_"):
-        nonce = param.replace("unlock_", "", 1)
+        nonce = param.replace("unlock_", "", 1).strip()
         token = consume_pending_unlock(nonce, user_id)
         if not token:
-            bot.reply_to(message, "⏳ Unlock session expire ya invalid hai. Dubara link open karo.")
+            print(f"[UNLOCK MISS] user={user_id} nonce={nonce}")
+            bot.reply_to(
+                message,
+                "⏳ Unlock session expire ya reset ho gaya hai (shayad server restart hua). "
+                "Dubara link open karo.",
+            )
             return
         set_user_session(user_id, token, time.time() + UNLOCK_TTL_SECONDS)
         bot.send_message(message.chat.id, "✅ Verified! Files bhej raha hoon...")
