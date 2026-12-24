@@ -29,6 +29,7 @@ userbot: TelegramClient | None = None
 userbot_ready = False
 login_state: dict[int, dict] = {}
 relay_queue: asyncio.Queue = asyncio.Queue()
+runtime_running = False
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -62,7 +63,6 @@ def load_config() -> dict:
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
     default_cfg.update(data)
-    default_cfg["is_running"] = False
     return default_cfg
 
 
@@ -88,10 +88,22 @@ def save_session_string(session_str: str) -> None:
 
 def normalize_channel(val: str) -> str:
     val = val.strip()
+    private_match = re.search(r"(?:https?://)?t\.me/c/(\d+)(?:/\d+)?", val)
+    if private_match:
+        return f"-100{private_match.group(1)}"
     if val.startswith("https://t.me/"):
-        val = "@" + val.split("https://t.me/", 1)[1].split("/", 1)[0]
-    elif val.startswith("t.me/"):
-        val = "@" + val.split("t.me/", 1)[1].split("/", 1)[0]
+        slug = val.split("https://t.me/", 1)[1].split("/", 1)[0]
+        return val if slug.startswith("+") else "@" + slug
+    if val.startswith("t.me/"):
+        slug = val.split("t.me/", 1)[1].split("/", 1)[0]
+        return val if slug.startswith("+") else "@" + slug
+    return val
+
+
+def parse_target_entity(val: str):
+    val = normalize_channel(val)
+    if re.fullmatch(r"-?\d+", val):
+        return int(val)
     return val
 
 
@@ -105,7 +117,7 @@ async def attach_userbot_handlers(client: TelegramClient) -> None:
     @client.on(events.NewMessage)
     async def on_new_message(event):
         cfg = load_config()
-        if not cfg.get("is_running"):
+        if not runtime_running and not cfg.get("is_running"):
             return
         relay_bot = cfg.get("relay_bot", "").strip()
         sources = [normalize_channel(s) for s in cfg.get("source_channels", [])]
@@ -138,7 +150,7 @@ async def relay_worker() -> None:
         try:
             cfg = load_config()
             relay_bot = cfg.get("relay_bot", "").strip()
-            if not cfg.get("is_running") or not userbot_ready or not userbot or not relay_bot:
+            if (not runtime_running and not cfg.get("is_running")) or not userbot_ready or not userbot or not relay_bot:
                 continue
 
             links_text = "\n".join(item["links"])
@@ -147,7 +159,8 @@ async def relay_worker() -> None:
                 f"Links:\n{links_text if links_text else '(no link)'}\n\n"
                 f"{item['text']}".strip()
             )
-            await userbot.send_message(relay_bot, msg)
+            target = parse_target_entity(relay_bot)
+            await userbot.send_message(target, msg)
             await asyncio.sleep(max(1, int(cfg.get("delay_seconds", 2))))
         except Exception as e:
             print(f"Relay error: {e}")
@@ -181,11 +194,13 @@ async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global runtime_running
     if not is_admin(update):
         return
     if not userbot_ready:
-        await update.message.reply_text("Pehle /login karke account connect karo.")
+        await update.message.reply_text("Pehle /login karke account connect karo (ya SESSION_STRING set karo).")
         return
+    runtime_running = True
     cfg = load_config()
     cfg["is_running"] = True
     save_config(cfg)
@@ -193,8 +208,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global runtime_running
     if not is_admin(update):
         return
+    runtime_running = False
     cfg = load_config()
     cfg["is_running"] = False
     save_config(cfg)
@@ -257,30 +274,63 @@ async def cmd_onlylinks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"only_with_links = {val}")
 
 
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    msg = update.message
+    if msg and msg.forward_origin:
+        origin = msg.forward_origin
+        chat = getattr(origin, "chat", None)
+        if chat:
+            await update.message.reply_text(
+                f"Title: {chat.title}\nID: `{chat.id}`\nUse: `/addsource {chat.id}`",
+                parse_mode="Markdown",
+            )
+            return
+    await update.message.reply_text(
+        "Private channel ki ID nikalne ke liye us channel ka koi bhi message is bot ko forward karo."
+    )
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     cfg = load_config()
+    running = runtime_running or bool(cfg.get("is_running"))
     sources = "\n".join(f"- {s}" for s in cfg.get("source_channels", [])) or "None"
-    msg = (
+    status_msg = (
         f"Login: {'READY' if userbot_ready else 'NOT LOGGED IN'}\n"
-        f"Running: {'YES' if cfg.get('is_running') else 'NO'}\n"
+        f"Running: {'YES' if running else 'NO'}\n"
         f"Relay Bot: {cfg.get('relay_bot') or 'None'}\n"
         f"Sources ({len(cfg.get('source_channels', []))}/{cfg.get('max_sources', 10)}):\n{sources}\n"
         f"Only with links: {cfg.get('only_with_links')}"
     )
-    await update.message.reply_text(msg)
+    await update.message.reply_text(status_msg)
 
 
-async def handle_login_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_text_or_forward(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
+    msg = update.message
+    if not msg:
+        return
+
+    # Agar private channel se message forward kiya gaya hai to ID dikhao
+    if msg.forward_origin:
+        chat = getattr(msg.forward_origin, "chat", None)
+        if chat:
+            await msg.reply_text(
+                f"Channel: {chat.title}\nID: `{chat.id}`\nAdd karne ke liye: `/addsource {chat.id}`",
+                parse_mode="Markdown",
+            )
+            return
+
     uid = update.effective_user.id
     state = login_state.get(uid)
     if not state:
         return
 
-    text = (update.message.text or "").strip()
+    text = (msg.text or "").strip()
     step = state.get("step")
 
     if step == "phone":
@@ -293,7 +343,7 @@ async def handle_login_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "phone": text,
             "phone_code_hash": sent.phone_code_hash,
         }
-        await update.message.reply_text("OTP bhej diya hai. Code bhejo.")
+        await msg.reply_text("OTP bhej diya hai. Code bhejo.")
 
     elif step == "code":
         client: TelegramClient = state["client"]
@@ -307,9 +357,9 @@ async def handle_login_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await finish_login(update, uid, client)
         except SessionPasswordNeededError:
             state["step"] = "password"
-            await update.message.reply_text("2FA password bhejo.")
+            await msg.reply_text("2FA password bhejo.")
         except Exception as e:
-            await update.message.reply_text(f"Login error: {e}")
+            await msg.reply_text(f"Login error: {e}")
 
     elif step == "password":
         client: TelegramClient = state["client"]
@@ -318,7 +368,7 @@ async def handle_login_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             save_session_string(client.session.save())
             await finish_login(update, uid, client)
         except Exception as e:
-            await update.message.reply_text(f"2FA error: {e}")
+            await msg.reply_text(f"2FA error: {e}")
 
 
 async def finish_login(update: Update, uid: int, client: TelegramClient):
@@ -344,8 +394,9 @@ async def main():
     app.add_handler(CommandHandler("removesource", cmd_removesource))
     app.add_handler(CommandHandler("setlimit", cmd_setlimit))
     app.add_handler(CommandHandler("onlylinks", cmd_onlylinks))
+    app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_login_text))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_or_forward))
 
     await app.initialize()
     await app.start()
