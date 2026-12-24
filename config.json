@@ -1,0 +1,8 @@
+{
+  "is_running": false,
+  "relay_bot": "",
+  "source_channels": [],
+  "max_sources": 10,
+  "only_with_links": true,
+  "delay_seconds": 2
+}
