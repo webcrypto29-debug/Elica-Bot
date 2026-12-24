@@ -153,12 +153,9 @@ async def relay_worker() -> None:
             if (not runtime_running and not cfg.get("is_running")) or not userbot_ready or not userbot or not relay_bot:
                 continue
 
-            links_text = "\n".join(item["links"])
-            msg = (
-                f"Source: {item['source']}\n"
-                f"Links:\n{links_text if links_text else '(no link)'}\n\n"
-                f"{item['text']}".strip()
-            )
+            msg = (item["text"] or "").strip()
+            if not msg:
+                continue
             target = parse_target_entity(relay_bot)
             await userbot.send_message(target, msg)
             await asyncio.sleep(max(1, int(cfg.get("delay_seconds", 2))))
@@ -315,7 +312,6 @@ async def handle_text_or_forward(update: Update, context: ContextTypes.DEFAULT_T
     if not msg:
         return
 
-    # Agar private channel se message forward kiya gaya hai to ID dikhao
     if msg.forward_origin:
         chat = getattr(msg.forward_origin, "chat", None)
         if chat:
