@@ -2,7 +2,8 @@ import asyncio
 import json
 import os
 import re
-from dotenv import load_dotenv
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError
@@ -15,12 +16,10 @@ from telegram.ext import (
     filters,
 )
 
-load_dotenv()
-
-API_ID = int(os.getenv("API_ID", "0"))
-API_HASH = os.getenv("API_HASH", "").strip()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+API_ID = int(os.getenv("API_ID", "30941010"))
+API_HASH = os.getenv("API_HASH", "656b09c4b54b8bd8ed8af3abaa209cb2").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9162588787:AAE92bO77z1_dCBNqAHthR2MqEsMTOqzhJc").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))  # Apni numeric Telegram ID (0 = sabke liye open)
 
 CONFIG_FILE = "config.json"
 SESSION_FILE = "session.txt"
@@ -30,6 +29,22 @@ userbot: TelegramClient | None = None
 userbot_ready = False
 login_state: dict[int, dict] = {}
 relay_queue: asyncio.Queue = asyncio.Queue()
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server():
+    port = int(os.getenv("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    Thread(target=server.serve_forever, daemon=True).start()
 
 
 def load_config() -> dict:
@@ -47,7 +62,7 @@ def load_config() -> dict:
     with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
     default_cfg.update(data)
-    default_cfg["is_running"] = False  # Boot par hamesha paused rahega
+    default_cfg["is_running"] = False
     return default_cfg
 
 
@@ -81,6 +96,8 @@ def normalize_channel(val: str) -> str:
 
 
 def is_admin(update: Update) -> bool:
+    if ADMIN_ID == 0:
+        return True
     return bool(update.effective_user and update.effective_user.id == ADMIN_ID)
 
 
@@ -108,12 +125,11 @@ async def attach_userbot_handlers(client: TelegramClient) -> None:
         if cfg.get("only_with_links", True) and not links:
             return
 
-        payload = {
+        await relay_queue.put({
             "source": chat_user or chat_id_str,
             "text": raw_text,
             "links": links,
-        }
-        await relay_queue.put(payload)
+        })
 
 
 async def relay_worker() -> None:
@@ -157,7 +173,6 @@ async def init_saved_userbot() -> None:
         await client.disconnect()
 
 
-# --- Control Bot Commands ---
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
@@ -316,9 +331,7 @@ async def finish_login(update: Update, uid: int, client: TelegramClient):
 
 
 async def main():
-    if not BOT_TOKEN or not ADMIN_ID:
-        raise RuntimeError("BOT_TOKEN aur ADMIN_ID set karo.")
-
+    start_health_server()
     load_config()
     await init_saved_userbot()
 
